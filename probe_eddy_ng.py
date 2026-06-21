@@ -504,6 +504,16 @@ class ProbeEddy:
         # Our virtual endstop wrapper -- used for homing.
         self._endstop_wrapper = ProbeEddyEndstopWrapper(self)
 
+        # Lowest Z the toolhead may descend to. Used as the dive target when
+        # newer Klipper drives G28 Z homing through the probe-session interface
+        # (see start_probe_session / ProbeEddyDescendProbe below).
+        if hasattr(probe, "lookup_minimum_z"):
+            self._z_min_position = probe.lookup_minimum_z(config)
+        else:
+            self._z_min_position = config.getsection("printer").getfloat(
+                "minimum_z_position", 0.0, note_valid=False
+            )
+
         # There can only be one active sampler at a time
         self._sampler: ProbeEddySampler = None
         self._last_sampler: ProbeEddySampler = None
@@ -1442,16 +1452,21 @@ class ProbeEddy:
         }
 
     def start_probe_session(self, gcmd):
+        method = gcmd.get("METHOD", "automatic").lower()
+        # Newer Klipper (commit 5cbebdc3c, "homing: Use main probe code when
+        # homing with probe:z_virtual_endstop") drives G28 Z homing through this
+        # probe-session interface, calling it *before* Z is homed. The scanning
+        # probe requires Z to already be homed, so in that case return a descend
+        # session that physically dives to the trigger height instead -- this
+        # mirrors Klipper's own probe_eddy_current.py {scan, tap, descend}
+        # dispatch and reuses our existing endstop-homing machinery.
+        if method not in ("scan", "rapid_scan") and not self._z_homed():
+            session = ProbeEddyDescendProbe(self, gcmd)
+            session._start_session()
+            return session
         session = ProbeEddyScanningProbe(self, gcmd)
         session._start_session()
         return session
-        # method = gcmd.get('METHOD', 'automatic').lower()
-        # if method in ('scan', 'rapid_scan'):
-        #    session = ProbeEddyScanningProbe(self, gcmd)
-        #    session._start_session()
-        #    return session
-        #
-        # return self._probe_session.start_probe_session(gcmd)
 
     def get_status(self, eventtime):
         if self._cmd_helper is not None:
@@ -2186,6 +2201,69 @@ class ProbeEddy:
 # as if the probing happened (i.e. relative to
 # z_offset/home_trigger_height).
 @final
+# A probe session used when Klipper drives G28 Z homing through the
+# probe-session interface (newer Klipper). Unlike ProbeEddyScanningProbe, this
+# does not require Z to be homed: it performs a physical dive to the trigger
+# height using the existing endstop wrapper, exactly like the legacy endstop
+# home did. Modeled on Klipper's probe_eddy_current.py "descend" session.
+class ProbeEddyDescendProbe:
+    def __init__(self, eddy: ProbeEddy, gcmd: GCodeCommand):
+        self.eddy = eddy
+        self._printer = eddy._printer
+        self._results = []
+
+    def _start_session(self):
+        # Drive a plain dive (no tap); the endstop triggers at
+        # home_trigger_height via the sensor frequency threshold.
+        self.eddy._endstop_wrapper.tap_config = None
+
+    def get_probe_params(self, gcmd):
+        return {
+            "lift_speed": self.eddy.params.lift_speed,
+            "probe_speed": self.eddy.params.probe_speed,
+        }
+
+    def run_probe(self, gcmd, *args: Any, **kwargs: Any):
+        eddy = self.eddy
+        toolhead = self._printer.lookup_object("toolhead")
+        pos = toolhead.get_position()
+        pos[2] = eddy._z_min_position
+        speed = eddy.params.probe_speed
+
+        phoming = self._printer.lookup_object("homing")
+        # On the first homing attempt the toolhead may legitimately start at/near
+        # the trigger point; eddy repositions to a safe dive height in its
+        # homing:homing_move_begin handler, so skip the "no movement" check then.
+        if hasattr(phoming, "check_probe_first_home"):
+            check_movement = not phoming.check_probe_first_home(gcmd)
+        else:
+            check_movement = True
+
+        # probing_move fires homing:homing_move_begin (which starts the sampler
+        # and moves us to the dive start height), runs the endstop home, and
+        # returns the toolhead position at trigger.
+        trig_pos = phoming.probing_move(
+            eddy._endstop_wrapper, pos, speed, check_movement=check_movement
+        )
+
+        # Klipper's homing code does `curpos[2] -= bed_z`; choosing
+        # bed_z = trig_pos.z - position_endstop leaves the toolhead at
+        # position_endstop (home_trigger_height), matching the legacy
+        # endstop-home semantics.
+        z_endstop = eddy._endstop_wrapper.get_position_endstop()
+        offsets = (eddy.params.x_offset, eddy.params.y_offset, z_endstop)
+        res = manual_probe.create_probe_result(trig_pos, offsets)
+        self._results.append(res)
+
+    def pull_probed_results(self):
+        results = self._results
+        self._results = []
+        return results
+
+    def end_probe_session(self):
+        self._results = []
+
+
 class ProbeEddyScanningProbe:
     def __init__(self, eddy: ProbeEddy, gcmd: GCodeCommand):
         self.eddy = eddy
